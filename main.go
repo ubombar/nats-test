@@ -7,6 +7,8 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"runtime"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -55,7 +57,7 @@ func runOrch() {
 	}
 	defer nc.Drain()
 
-	js, err := jetstream.New(nc)
+	js, err := jetstream.New(nc, jetstream.WithPublishAsyncMaxPending(streamMaxMsgs))
 	if err != nil {
 		log.Fatalf("[orch] jetstream: %v", err)
 	}
@@ -69,55 +71,75 @@ func runOrch() {
 		MaxMsgs:   streamMaxMsgs,
 		Discard:   jetstream.DiscardNew,
 		Storage:   jetstream.MemoryStorage,
-		Retention: jetstream.WorkQueuePolicy, // messages deleted on ack
+		Retention: jetstream.WorkQueuePolicy,
 	})
 	if err != nil {
 		log.Fatalf("[orch] create stream: %v", err)
 	}
 
-	// Pre-fill credits — one per stream slot.
+	// Credits — one per stream slot, shared across all publisher workers.
 	credits := make(chan struct{}, streamMaxMsgs)
 	for range streamMaxMsgs {
 		credits <- struct{}{}
 	}
 
-	// Each pong = agent finished one ping = one slot freed = one credit back.
+	// Pong receiver — restores one credit per pong.
+	var received atomic.Int64
 	pongCh := make(chan *nats.Msg, streamMaxMsgs)
 	nc.ChanSubscribe(pongSubject, pongCh)
 	go func() {
-		for msg := range pongCh {
-			var pong Pong
-			json.Unmarshal(msg.Data, &pong)
-			log.Printf("[orch] pong id=%d", pong.ID)
+		for range pongCh {
+			received.Add(1)
 			credits <- struct{}{}
 		}
 	}()
 
-	// Publisher blocks on credits — zero credits = stream full = wait.
+	// Metrics — print throughput every second.
 	go func() {
-		for id := 0; ; id++ {
-			select {
-			case <-ctx.Done():
-				return
-			case <-credits:
-			}
-
-			ping := Ping{ID: id}
-			payload, _ := json.Marshal(ping)
-
-			_, err := js.Publish(ctx, pingSubject, payload)
-			if err != nil {
-				log.Printf("[orch] publish error: %v", err)
-				credits <- struct{}{} // put credit back
-				continue
-			}
-			log.Printf("[orch] ping id=%d", id)
+		prev := int64(0)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			cur := received.Load()
+			fmt.Printf("[orch] throughput=%d msg/s\n", cur-prev)
+			prev = cur
 		}
 	}()
+
+	// Publisher workers — each grabs a credit, fires PublishAsync, moves on.
+	// PublishAsync does not wait for server ack, so workers never block on RTT.
+	// Credits are the only throttle — when they run out all workers block.
+	var sent atomic.Int64
+	numWorkers := runtime.NumCPU()
+	for range numWorkers {
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-credits:
+				}
+
+				id := int(sent.Add(1))
+				ping := Ping{ID: id}
+				payload, _ := json.Marshal(ping)
+
+				_, err := js.PublishAsync(pingSubject, payload)
+				if err != nil {
+					credits <- struct{}{} // put credit back on error
+				}
+			}
+		}()
+	}
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
+
+	select {
+	case <-js.PublishAsyncComplete():
+	case <-time.After(5 * time.Second):
+	}
 	log.Println("[orch] done")
 }
 
@@ -148,17 +170,17 @@ func runAgent() {
 		log.Fatalf("[agent] create consumer: %v", err)
 	}
 
+	// Consumer callback runs concurrently — one goroutine per message
+	// up to MaxAckPending. No explicit worker pool needed.
 	cc, err := consumer.Consume(func(msg jetstream.Msg) {
 		var ping Ping
 		json.Unmarshal(msg.Data(), &ping)
-		log.Printf("[agent] ping id=%d — working...", ping.ID)
 
 		pong := Pong{ID: ping.ID}
 		payload, _ := json.Marshal(pong)
 		nc.Publish(pongSubject, payload)
 
-		msg.Ack() // deletes message from stream (WorkQueuePolicy)
-		log.Printf("[agent] pong id=%d — done", ping.ID)
+		msg.Ack()
 	})
 	if err != nil {
 		log.Fatalf("[agent] consume: %v", err)
